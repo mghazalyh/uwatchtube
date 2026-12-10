@@ -1,0 +1,57 @@
+# .NET
+bin/
+obj/
+out/
+publish/
+TestResults/
+*.user
+.vs/
+
+# Node
+node_modules/
+dist/
+playwright-report/
+test-results/
+
+# Data (keep folder, ignore contents except .gitkeep)
+data/media/*
+data/temp/*
+data/logs/*
+data/*.db
+data/*.db-shm
+data/*.db-wal
+!data/.gitkeep
+
+# Env secrets
+.env
+*.local
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Playwright
+/playwright-report/
+/test-results/
+
+# Local deploy staging + zrok state
+tmp/
+.zrok-home/
+
+# Generated SPA bundle (rebuilt by scripts/publish.sh)
+src/UWatchTube.Api/wwwroot/
+
+# iOS build outputs (regenerable)
+ios/UWatchTubeiOS/build/
+ios/UWatchTubeiOS/*.ipa
+
+# local archive of the pre-public history
+.git.private-history/
+
+# Runtime state that must never be committed (any project)
+**/data/logs/
+**/data/temp/
+**/data/*.db
+**/data/*.db-shm
+**/data/*.db-wal
+*.ipa

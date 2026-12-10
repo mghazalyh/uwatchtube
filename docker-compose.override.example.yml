@@ -1,0 +1,6 @@
+# Copy to docker-compose.override.yml for Apple Silicon (x64 emulation) or local tweaks.
+# WARNING: mssql images are officially x86-64. On ARM Macs emulation is slow; prefer an
+# external SQL Server (Windows PC / LAN server) via SQLSERVER_CONNECTION_STRING.
+services:
+  db:
+    platform: linux/amd64

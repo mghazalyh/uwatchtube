@@ -1,0 +1,91 @@
+name: release
+
+# Builds installable artifacts for every layer and attaches them to a GitHub
+# Release. Triggered by a version tag (v*) or manually from the Actions tab.
+#
+# The iOS IPA is UNSIGNED: it is a build artifact, not something you can
+# install as-is. Sign it with your own certificate/profile before installing.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  ios-ipa:
+    name: ios unsigned ipa
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+      - name: build
+        working-directory: ios/UWatchTubeiOS
+        run: |
+          xcodebuild -project UWatchTubeiOS.xcodeproj -target UWatchTubeiOS \
+            -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO \
+            SYMROOT="$PWD/build" OBJROOT="$PWD/build/obj" build
+      - name: package unsigned ipa
+        working-directory: ios/UWatchTubeiOS
+        run: |
+          rm -rf build/Payload build/UWatchTubeiOS-unsigned.ipa
+          mkdir -p build/Payload
+          cp -R build/Release-iphoneos/UWatchTubeiOS.app build/Payload/
+          cd build && zip -qr UWatchTubeiOS-unsigned.ipa Payload
+          unzip -l UWatchTubeiOS-unsigned.ipa | head -12
+          ls -lh UWatchTubeiOS-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uwatchtube-ios-unsigned-ipa
+          path: ios/UWatchTubeiOS/build/UWatchTubeiOS-unsigned.ipa
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: ios/UWatchTubeiOS/build/UWatchTubeiOS-unsigned.ipa
+          body: |
+            Unsigned builds for this revision.
+
+            - `UWatchTubeiOS-unsigned.ipa` — Release iPhoneOS build, unsigned.
+              Sign it with your own certificate and provisioning profile before
+              installing (or build from source and sign locally).
+          fail_on_unmatched_files: true
+
+  server:
+    name: server bundle (osx-arm64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: src/UWatchTube.Web/package-lock.json
+      - name: build web
+        working-directory: src/UWatchTube.Web
+        run: |
+          npm ci
+          npm run build
+      - name: stage web into wwwroot
+        run: |
+          mkdir -p src/UWatchTube.Api/wwwroot
+          cp -R src/UWatchTube.Web/dist/. src/UWatchTube.Api/wwwroot/
+      - name: publish
+        run: |
+          dotnet publish src/UWatchTube.Api/UWatchTube.Api.csproj \
+            -c Release -r osx-arm64 --self-contained \
+            -o publish/osx-arm64
+          tar -czf UWatchTube-server-osx-arm64.tar.gz -C publish/osx-arm64 .
+          ls -lh UWatchTube-server-osx-arm64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uwatchtube-server-osx-arm64
+          path: UWatchTube-server-osx-arm64.tar.gz
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: UWatchTube-server-osx-arm64.tar.gz
+          fail_on_unmatched_files: true

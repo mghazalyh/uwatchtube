@@ -1,0 +1,13 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/UWatchTube.Api/UWatchTube.Api.csproj" />
+    <Project Path="src/UWatchTube.Application/UWatchTube.Application.csproj" />
+    <Project Path="src/UWatchTube.Domain/UWatchTube.Domain.csproj" />
+    <Project Path="src/UWatchTube.Infrastructure/UWatchTube.Infrastructure.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/UWatchTube.ApiTests/UWatchTube.ApiTests.csproj" />
+    <Project Path="tests/UWatchTube.IntegrationTests/UWatchTube.IntegrationTests.csproj" />
+    <Project Path="tests/UWatchTube.UnitTests/UWatchTube.UnitTests.csproj" />
+  </Folder>
+</Solution>

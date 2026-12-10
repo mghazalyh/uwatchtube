@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>com.uwatchtube.nas-mount</string>
+<key>ProgramArguments</key><array><string>/bin/bash</string><string>/Users/you/uwatchtube/uwatchtube/scripts/macos/mount-nas.sh</string></array>
+<key>RunAtLoad</key><true/>
+<key>StartInterval</key><integer>1800</integer>
+<key>ThrottleInterval</key><integer>30</integer>
+<key>StandardOutPath</key><string>/Users/you/Applications/uWatchTube/data/logs/nas-mount.log</string>
+<key>StandardErrorPath</key><string>/Users/you/Applications/uWatchTube/data/logs/nas-mount.err.log</string>
+</dict></plist>
