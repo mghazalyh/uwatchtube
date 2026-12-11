@@ -197,8 +197,16 @@ public sealed class OpencodeShellTests
             ["UWatchTube:OpencodeToken"] = "secret",
             ["UWatchTube:OpencodeStatePath"] = StatePathOf(runner),
         }).Build();
-        var runner2 = new OpencodeRunner(backend, cfg2, NullLogger<OpencodeRunner>.Instance);
-        Assert.Equal(2, runner2.ListSessions().Count);
+        // The state file is written asynchronously; a partially flushed file makes
+        // the fresh runner load nothing. Retry construction (as a restart would)
+        // instead of asserting on a single read.
+        OpencodeRunner? runner2 = null;
+        Assert.True(SpinWait.SpinUntil(() =>
+        {
+            runner2 = new OpencodeRunner(backend, cfg2, NullLogger<OpencodeRunner>.Instance);
+            return runner2.ListSessions().Count == 2;
+        }, TimeSpan.FromSeconds(10)), "second runner never loaded both sessions");
+        Assert.Equal(2, runner2!.ListSessions().Count);
         var restored = runner2.ListSessions().Select(s => JsonSerializer.Serialize(s)).ToList();
         Assert.All(restored, j => Assert.DoesNotContain("\"status\":\"running\"", j));
     }
