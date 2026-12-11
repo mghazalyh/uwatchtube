@@ -52,6 +52,14 @@ database is local, so there is no external dependency left besides YouTube.
   - `LiveMonitorSchedulerService` (live probing)
   - `JobWorkerService` (download/live/general pools)
   - `CleanupSchedulerService` (temp/log cleanup + backfills)
+- Video lifecycle: scheduled broadcasts are discovered before they air with a
+  zero duration and are **not** short videos. `VideoLifecyclePolicy` (domain)
+  classifies scheduled/live/completed-replay/replay-pending/published/unavailable
+  with explicit download outcomes; `VideoLifecycleReconciler` (infrastructure)
+  refreshes unresolved videos on every channel scan and every 5 minutes (batched,
+  persisted `NextMetadataRefreshAtUtc` backoff, bounded attempts) and enqueues
+  through the normal dedupe keys. `MonitorLive=false` still downloads completed
+  replays; it only disables recording on air.
 - Durable jobs live in the database (`EfJobQueue`, `UPDLOCK/READPAST` on SQL Server); job types
   are in `src/UWatchTube.Domain/Enums.cs`. The daily `CleanupMedia` job handles
   the channel-scoped 30-day media retention; it is separate from `Cleanup`.
