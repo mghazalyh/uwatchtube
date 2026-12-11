@@ -82,6 +82,8 @@ public sealed class UWatchTubeDbContext : DbContext
             e.Property(x => x.CaptureNote).HasMaxLength(1024);
             e.Property(x => x.ImportedFrom).HasMaxLength(32);
             e.HasIndex(x => x.ThumbnailState);
+            e.HasIndex(x => x.NextMetadataRefreshAtUtc);
+            e.Property(x => x.Availability).HasMaxLength(32);
             e.HasOne(x => x.Channel).WithMany(c => c.Videos).HasForeignKey(x => x.ChannelId).OnDelete(DeleteBehavior.Restrict);
             e.HasOne(x => x.DuplicateOfVideo).WithMany().HasForeignKey(x => x.DuplicateOfVideoId).OnDelete(DeleteBehavior.NoAction);
         });

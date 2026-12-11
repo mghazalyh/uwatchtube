@@ -22,7 +22,11 @@ public sealed record YouTubeVideoDetails(
     long? LikeCount,
     long? CommentCount,
     string? LiveStatus,
-    string? ThumbnailUrl);
+    string? ThumbnailUrl,
+    DateTimeOffset? ScheduledStartAtUtc = null,
+    DateTimeOffset? ActualStartAtUtc = null,
+    DateTimeOffset? ActualEndAtUtc = null,
+    string? Availability = null);
 
 public sealed record YouTubeComment(
     string YouTubeCommentId,
@@ -55,7 +59,9 @@ public sealed record VideoProbeResult(
     bool IsLive,
     DateTimeOffset? ActualStartTime,
     string? ChannelId,
-    string? ChannelName);
+    string? ChannelName,
+    long? DurationSeconds = null,
+    string? Availability = null);
 
 public sealed record DownloadProgress(
     double Percent,

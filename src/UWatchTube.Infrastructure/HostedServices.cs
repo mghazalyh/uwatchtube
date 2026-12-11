@@ -311,3 +311,56 @@ public sealed class CleanupSchedulerService : BackgroundService
         }
     }
 }
+
+/// <summary>
+/// Time-driven lifecycle reconciliation. Upload scans only see the most recent
+/// playlist window; this pass revisits videos whose metadata is due for a
+/// refresh (scheduled broadcasts, processing replays, unresolved durations) so
+/// they stay recoverable even after they fall out of that window.
+/// </summary>
+public sealed class LifecycleReconcilerService : BackgroundService
+{
+    private readonly IServiceProvider _sp;
+    private readonly ILogger<LifecycleReconcilerService> _logger;
+
+    public LifecycleReconcilerService(IServiceProvider sp, ILogger<LifecycleReconcilerService> logger)
+    {
+        _sp = sp;
+        _logger = logger;
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken ct)
+    {
+        // Let startup recovery and the first scan settle before reconciling.
+        try { await Task.Delay(TimeSpan.FromMinutes(2), ct); }
+        catch (OperationCanceledException) { return; }
+
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                using var scope = _sp.CreateScope();
+                var settings = scope.ServiceProvider.GetRequiredService<ISettingsService>();
+                var opts = await settings.GetAsync(ct);
+                var reconciler = scope.ServiceProvider.GetRequiredService<VideoLifecycleReconciler>();
+                var report = await reconciler.ReconcileDueAsync(40, opts.MinimumVideoDurationSeconds, ct);
+                if (report.Examined > 0)
+                {
+                    _logger.LogInformation(
+                        "LIFECYCLE_RECONCILE_COMPLETED examined={Examined} metadata_refreshed={Refreshed} lifecycle_transitions={Transitions} downloads_queued={Queued} duplicate_jobs_suppressed={Suppressed} confirmed_short={Short} deferred_upcoming={Upcoming} deferred_replay={Replay} deferred_unavailable={Unavailable} refresh_failures={Failures}",
+                        report.Examined, report.MetadataRefreshed, report.LifecycleTransitions, report.DownloadsQueued,
+                        report.DuplicatesSuppressed, report.ConfirmedShort, report.DeferredUpcoming, report.DeferredReplay,
+                        report.DeferredUnavailable, report.RefreshFailures);
+                }
+            }
+            catch (OperationCanceledException) { break; }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Lifecycle reconciliation tick failed");
+            }
+
+            try { await Task.Delay(TimeSpan.FromMinutes(5), ct); }
+            catch (OperationCanceledException) { break; }
+        }
+    }
+}

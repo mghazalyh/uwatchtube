@@ -38,8 +38,14 @@ public sealed class FakeYouTubeClient : IYouTubeApiClient
         return Task.FromResult<IReadOnlyList<PlaylistVideo>>(Array.Empty<PlaylistVideo>());
     }
 
+    /// <summary>Simulates a provider outage for metadata refreshes.</summary>
+    public bool ThrowOnDetails { get; set; }
+
     public Task<IReadOnlyList<YouTubeVideoDetails>> GetVideoDetailsAsync(IReadOnlyList<string> ids, CancellationToken ct = default)
-        => Task.FromResult<IReadOnlyList<YouTubeVideoDetails>>(ids.Where(Details.ContainsKey).Select(id => Details[id]).ToList());
+    {
+        if (ThrowOnDetails) throw new HttpRequestException("provider unavailable");
+        return Task.FromResult<IReadOnlyList<YouTubeVideoDetails>>(ids.Where(Details.ContainsKey).Select(id => Details[id]).ToList());
+    }
 
     public Dictionary<string, List<YouTubeComment>> Comments { get; } = new();
 
@@ -121,7 +127,9 @@ public sealed class ScannerTests
         var settings = new SettingsService(db,
             Options.Create(new UWatchTubeOptions { InitialBackfillCount = 0, MinimumVideoDurationSeconds = minDurationSeconds }),
             NullLogger<SettingsService>.Instance);
-        var scanner = new ChannelScanner(db, yt, queue, settings, NullLogger<ChannelScanner>.Instance);
+        var lifecycle = new VideoLifecycleReconciler(db, yt, new FakeYtDlp(), queue,
+            NullLogger<VideoLifecycleReconciler>.Instance);
+        var scanner = new ChannelScanner(db, yt, queue, settings, lifecycle, NullLogger<ChannelScanner>.Instance);
         return (db, yt, queue, scanner);
     }
 
@@ -223,7 +231,7 @@ public sealed class ScannerTests
     }
 
     [Fact]
-    public async Task Live_Video_Exempt_From_Minimum_Duration()
+    public async Task Live_Video_Is_Deferred_But_Still_Exempt_From_Minimum_Duration()
     {
         var (db, yt, _, scanner) = Create();
         var ch = new Channel { YouTubeChannelId = "UC1234567890123456789012", Name = "C", StorageKey = "UC1234567890123456789012", UploadsPlaylistId = "UU123" };
@@ -233,7 +241,16 @@ public sealed class ScannerTests
         yt.Playlists["UU123"] = new List<PlaylistVideo> { new("live1", DateTimeOffset.UtcNow, "Live"), new("vid1", DateTimeOffset.UtcNow.AddHours(-1), "V1") };
         yt.Details["live1"] = new YouTubeVideoDetails("live1", "Live", "desc", DateTimeOffset.UtcNow, 60, 10, 1, 0, "is_live", null);
         await scanner.ScanChannelAsync(ch.Id);
-        Assert.Equal(1, await db.Jobs.CountAsync(j => j.Type == JobType.DownloadVideo));
+
+        // Upload monitoring must not pull a stream that is still on air (that is
+        // what MonitorLive/recording is for), even though it is only 60s long.
+        Assert.Equal(0, await db.Jobs.CountAsync(j => j.Type == JobType.DownloadVideo));
+        var live = await db.Videos.FirstAsync(v => v.YouTubeVideoId == "live1");
+        Assert.Equal("Discovered", live.ProcessingState);
+        Assert.NotNull(live.NextMetadataRefreshAtUtc);
+
+        // The 720s minimum itself never applies to an active live video.
+        Assert.True(DurationPolicy.IsDownloadEligible(60, 720, isLive: true));
     }
 
     [Fact]

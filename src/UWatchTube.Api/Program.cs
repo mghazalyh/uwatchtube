@@ -163,6 +163,7 @@ builder.Services.AddSingleton<OpencodeRunner>();
 builder.Services.AddScoped<IDuplicateDetector, DuplicateDetector>();
 builder.Services.AddScoped<CaptionProcessor>();
 builder.Services.AddScoped<ITranscriptProvider, DbTranscriptProvider>();
+builder.Services.AddScoped<VideoLifecycleReconciler>();
 builder.Services.AddScoped<ChannelScanner>();
 builder.Services.AddScoped<JobDispatcher>();
 builder.Services.AddScoped<LiveCaptureProjector>();
@@ -179,6 +180,7 @@ if (!builder.Environment.IsEnvironment("Testing"))
     builder.Services.AddHostedService<LiveMonitorSchedulerService>();
     builder.Services.AddHostedService<JobWorkerService>();
     builder.Services.AddHostedService<CleanupSchedulerService>();
+    builder.Services.AddHostedService<LifecycleReconcilerService>();
 }
 
 builder.Services.AddControllers()

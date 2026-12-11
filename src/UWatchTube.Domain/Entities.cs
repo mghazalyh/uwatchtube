@@ -50,8 +50,16 @@ public sealed class Video
     public long? CommentCount { get; set; }
     public VideoType VideoType { get; set; } = VideoType.Unknown;
     public string? LiveStatus { get; set; }
+    public DateTimeOffset? ScheduledStartAtUtc { get; set; }
     public DateTimeOffset? ActualLiveStartAtUtc { get; set; }
     public DateTimeOffset? ActualLiveEndAtUtc { get; set; }
+    /// <summary>Provider availability ("public", "private", "subscriber_only", …).</summary>
+    public string? Availability { get; set; }
+    /// <summary>When lifecycle metadata was last successfully refreshed.</summary>
+    public DateTimeOffset? MetadataRefreshedAtUtc { get; set; }
+    /// <summary>When reconciliation should next revisit this unresolved video.</summary>
+    public DateTimeOffset? NextMetadataRefreshAtUtc { get; set; }
+    public int MetadataRefreshAttempts { get; set; }
     public int? Width { get; set; }
     public int? Height { get; set; }
     public string? MimeType { get; set; }

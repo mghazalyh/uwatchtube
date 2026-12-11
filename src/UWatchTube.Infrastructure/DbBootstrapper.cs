@@ -34,6 +34,10 @@ public static class DbBootstrapper
             else
             {
                 await db.Database.EnsureCreatedAsync(ct);
+                // EnsureCreated never alters an existing schema, and this install
+                // has no EF migration history (the database was created by
+                // EnsureCreated when the app moved to SQLite). Evolve additively.
+                await EnsureSqliteSchemaAsync(db, ct);
             }
             if (!await db.Settings.AnyAsync(ct))
             {
@@ -45,6 +49,46 @@ public static class DbBootstrapper
         {
             Serilog.Log.Warning(ex, "Database migration attempt failed");
             throw;
+        }
+    }
+
+    private static async Task EnsureSqliteSchemaAsync(UWatchTubeDbContext db, CancellationToken ct)
+    {
+        var columns = new (string Table, string Column, string Ddl)[]
+        {
+            ("Videos", "ScheduledStartAtUtc", "TEXT NULL"),
+            ("Videos", "Availability", "TEXT NULL"),
+            ("Videos", "MetadataRefreshedAtUtc", "TEXT NULL"),
+            ("Videos", "NextMetadataRefreshAtUtc", "TEXT NULL"),
+            ("Videos", "MetadataRefreshAttempts", "INTEGER NOT NULL DEFAULT 0"),
+        };
+        foreach (var (table, column, ddl) in columns)
+        {
+            if (await ColumnExistsAsync(db, table, column, ct)) continue;
+            await db.Database.ExecuteSqlRawAsync($"ALTER TABLE \"{table}\" ADD COLUMN \"{column}\" {ddl};", ct);
+            Serilog.Log.Information("SQLITE_SCHEMA_ADDED table={Table} column={Column}", table, column);
+        }
+        await db.Database.ExecuteSqlRawAsync(
+            "CREATE INDEX IF NOT EXISTS \"IX_Videos_NextMetadataRefreshAtUtc\" ON \"Videos\" (\"NextMetadataRefreshAtUtc\");", ct);
+    }
+
+    private static async Task<bool> ColumnExistsAsync(UWatchTubeDbContext db, string table, string column, CancellationToken ct)
+    {
+        var conn = db.Database.GetDbConnection();
+        var wasClosed = conn.State != System.Data.ConnectionState.Open;
+        if (wasClosed) await conn.OpenAsync(ct);
+        try
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"PRAGMA table_info(\"{table}\");";
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+                if (string.Equals(reader.GetString(1), column, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+        finally
+        {
+            if (wasClosed) await conn.CloseAsync();
         }
     }
 }

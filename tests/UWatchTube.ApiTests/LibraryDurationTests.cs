@@ -28,7 +28,7 @@ public sealed class LibraryDurationTests : IClassFixture<CustomFactory>
         return ch;
     }
 
-    private static Video MkVideo(Channel ch, string tag, long? duration, VideoType type = VideoType.Normal, string? liveStatus = null)
+    private static Video MkVideo(Channel ch, string tag, long? duration, VideoType type = VideoType.Normal, string? liveStatus = null, bool downloaded = true)
         => new()
         {
             YouTubeVideoId = "ld" + tag + Guid.NewGuid().ToString("N")[..8],
@@ -37,9 +37,9 @@ public sealed class LibraryDurationTests : IClassFixture<CustomFactory>
             VideoType = type,
             LiveStatus = liveStatus,
             DurationSeconds = duration,
-            IsDownloaded = true,
-            DownloadState = "Downloaded",
-            ProcessingState = "Ready",
+            IsDownloaded = downloaded,
+            DownloadState = downloaded ? "Downloaded" : "Pending",
+            ProcessingState = downloaded ? "Ready" : "Discovered",
         };
 
     private async Task SetMinAsync(HttpClient client, int seconds)
@@ -253,32 +253,32 @@ public sealed class LibraryDurationTests : IClassFixture<CustomFactory>
         var ch = await SeedChannelAsync(db, "G" + tag);
 
         // Unknown + API says long → resolved and allowed.
-        var v1 = MkVideo(ch, "g1" + tag, null);
+        var v1 = MkVideo(ch, "g1" + tag, null, downloaded: false);
         db.Videos.Add(v1);
         await db.SaveChangesAsync();
         FakeYouTubeForApi.Details[v1.YouTubeVideoId] = new YouTubeVideoDetails(v1.YouTubeVideoId, "T", null, null, 3600, null, null, null, "none", null);
         try
         {
-            var r1 = await DownloadDurationGate.CheckAsync(db, settings, api, v1, log, CancellationToken.None);
-            Assert.True(r1.Allowed);
+            var r1 = await DownloadDurationGate.CheckAsync(db, settings, api, new FakeYtDlpForApi(), v1, log, CancellationToken.None);
+            Assert.Equal(DownloadGateOutcome.Allowed, r1.Outcome);
             Assert.Equal(3600, v1.DurationSeconds);
 
             // Unknown + API says short → skipped with clear message, re-evaluable state.
-            var v2 = MkVideo(ch, "g2" + tag, null);
+            var v2 = MkVideo(ch, "g2" + tag, null, downloaded: false);
             db.Videos.Add(v2);
             await db.SaveChangesAsync();
             FakeYouTubeForApi.Details[v2.YouTubeVideoId] = new YouTubeVideoDetails(v2.YouTubeVideoId, "T", null, null, 300, null, null, null, "none", null);
-            var r2 = await DownloadDurationGate.CheckAsync(db, settings, api, v2, log, CancellationToken.None);
-            Assert.False(r2.Allowed);
-            Assert.StartsWith("Skipped:", r2.SkipMessage);
+            var r2 = await DownloadDurationGate.CheckAsync(db, settings, api, new FakeYtDlpForApi(), v2, log, CancellationToken.None);
+            Assert.Equal(DownloadGateOutcome.ConfirmedShort, r2.Outcome);
+            Assert.Contains("confirmed short", r2.Message);
             Assert.Equal("Discovered", v2.ProcessingState);
 
             // Live with unknown duration → exempt without API lookup.
-            var v3 = MkVideo(ch, "g3" + tag, null, VideoType.Live, "is_live");
+            var v3 = MkVideo(ch, "g3" + tag, null, VideoType.Live, "is_live", downloaded: false);
             db.Videos.Add(v3);
             await db.SaveChangesAsync();
-            var r3 = await DownloadDurationGate.CheckAsync(db, settings, api, v3, log, CancellationToken.None);
-            Assert.True(r3.Allowed);
+            var r3 = await DownloadDurationGate.CheckAsync(db, settings, api, new FakeYtDlpForApi(), v3, log, CancellationToken.None);
+            Assert.Equal(DownloadGateOutcome.Allowed, r3.Outcome);
         }
         finally
         {

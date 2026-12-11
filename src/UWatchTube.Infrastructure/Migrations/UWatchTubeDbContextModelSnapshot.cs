@@ -573,6 +573,10 @@ namespace UWatchTube.Infrastructure.Migrations
                     b.Property<DateTimeOffset?>("ActualLiveStartAtUtc")
                         .HasColumnType("datetimeoffset");
 
+                    b.Property<string>("Availability")
+                        .HasMaxLength(32)
+                        .HasColumnType("nvarchar(32)");
+
                     b.Property<string>("CaptureNote")
                         .HasMaxLength(1024)
                         .HasColumnType("nvarchar(1024)");
@@ -642,8 +646,17 @@ namespace UWatchTube.Infrastructure.Migrations
                     b.Property<string>("LiveStatus")
                         .HasColumnType("nvarchar(max)");
 
+                    b.Property<int>("MetadataRefreshAttempts")
+                        .HasColumnType("int");
+
+                    b.Property<DateTimeOffset?>("MetadataRefreshedAtUtc")
+                        .HasColumnType("datetimeoffset");
+
                     b.Property<string>("MimeType")
                         .HasColumnType("nvarchar(max)");
+
+                    b.Property<DateTimeOffset?>("NextMetadataRefreshAtUtc")
+                        .HasColumnType("datetimeoffset");
 
                     b.Property<string>("PreferredCaptionLanguage")
                         .HasColumnType("nvarchar(max)");
@@ -660,6 +673,9 @@ namespace UWatchTube.Infrastructure.Migrations
 
                     b.Property<string>("RelativeVideoPath")
                         .HasColumnType("nvarchar(max)");
+
+                    b.Property<DateTimeOffset?>("ScheduledStartAtUtc")
+                        .HasColumnType("datetimeoffset");
 
                     b.Property<string>("ThumbnailLastError")
                         .HasMaxLength(1024)
@@ -704,6 +720,8 @@ namespace UWatchTube.Infrastructure.Migrations
                     b.HasIndex("DuplicateState");
 
                     b.HasIndex("IsDownloaded");
+
+                    b.HasIndex("NextMetadataRefreshAtUtc");
 
                     b.HasIndex("PublishedAtUtc");
 

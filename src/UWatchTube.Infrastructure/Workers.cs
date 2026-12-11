@@ -13,13 +13,16 @@ public sealed class ChannelScanner
     private readonly IJobQueue _jobs;
     private readonly ILogger<ChannelScanner> _logger;
     private readonly ISettingsService _settings;
+    private readonly VideoLifecycleReconciler _lifecycle;
 
-    public ChannelScanner(UWatchTubeDbContext db, IYouTubeApiClient yt, IJobQueue jobs, ISettingsService settings, ILogger<ChannelScanner> logger)
+    public ChannelScanner(UWatchTubeDbContext db, IYouTubeApiClient yt, IJobQueue jobs, ISettingsService settings,
+        VideoLifecycleReconciler lifecycle, ILogger<ChannelScanner> logger)
     {
         _db = db ?? throw new ArgumentNullException(nameof(db));
         _yt = yt ?? throw new ArgumentNullException(nameof(yt));
         _jobs = jobs ?? throw new ArgumentNullException(nameof(jobs));
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        _lifecycle = lifecycle ?? throw new ArgumentNullException(nameof(lifecycle));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     }
 
@@ -65,13 +68,21 @@ public sealed class ChannelScanner
             var knownIds = await _db.Videos.Where(v => v.ChannelId == channelId).Select(v => v.YouTubeVideoId).ToListAsync(ct);
             var knownSet = new HashSet<string>(knownIds, StringComparer.Ordinal);
 
+            var scanOpts = await _settings.GetAsync(ct);
+            int backfill = scanOpts.InitialBackfillCount;
+            int minDuration = scanOpts.MinimumVideoDurationSeconds;
+
             // Start with ~10 recent items; paginate backwards if all are new.
             var fetched = (await _yt.GetRecentUploadsAsync(channel.UploadsPlaylistId, 10, ct)).ToList();
             if (fetched.Count == 0)
             {
+                // Even with nothing new in the playlist, previously discovered
+                // videos may have changed lifecycle (scheduled -> replay).
+                var emptyReport = await _lifecycle.ReconcileChannelAsync(channel, minDuration, ct);
                 channel.LastSuccessfulScanAtUtc = DateTimeOffset.UtcNow;
                 channel.LastError = null;
                 await _db.SaveChangesAsync(ct);
+                LogScanCompleted(channel, 0, 0, emptyReport);
                 return 0;
             }
             var plan = ScanPlanner.Plan(fetched, knownSet);
@@ -93,11 +104,6 @@ public sealed class ChannelScanner
                 var details = await _yt.GetVideoDetailsAsync(plan.NewVideos.Select(v => v.YouTubeVideoId).ToList(), ct);
                 var detailMap = details.ToDictionary(d => d.YouTubeVideoId, StringComparer.Ordinal);
                 bool isFirstScanEver = knownSet.Count == 0;
-                // Settings are re-read every scan so a duration change applies
-                // without restarting the server.
-                var scanOpts = await _settings.GetAsync(ct);
-                int backfill = scanOpts.InitialBackfillCount;
-                int minDuration = scanOpts.MinimumVideoDurationSeconds;
                 // Order oldest first so baseline is stable.
                 var ordered = plan.NewVideos.OrderBy(v => v.PublishedAtUtc ?? DateTimeOffset.MaxValue).ToList();
                 for (int i = 0; i < ordered.Count; i++)
@@ -112,13 +118,21 @@ public sealed class ChannelScanner
                         Title = det?.Title ?? item.Title ?? item.YouTubeVideoId,
                         Description = det?.Description,
                         PublishedAtUtc = det?.PublishedAtUtc ?? item.PublishedAtUtc,
-                        DurationSeconds = det?.DurationSeconds,
+                        DurationSeconds = det?.DurationSeconds is > 0 ? det.DurationSeconds : null,
                         ViewCount = det?.ViewCount,
                         LikeCount = det?.LikeCount,
                         CommentCount = det?.CommentCount,
                         LiveStatus = det?.LiveStatus,
-                        VideoType = ClassifyType(det?.LiveStatus),
+                        ScheduledStartAtUtc = det?.ScheduledStartAtUtc,
+                        ActualLiveStartAtUtc = det?.ActualStartAtUtc,
+                        ActualLiveEndAtUtc = det?.ActualEndAtUtc,
+                        Availability = det?.Availability,
+                        VideoType = VideoLifecycleReconciler.ClassifyType(det?.LiveStatus),
                         ProcessingState = "Discovered",
+                        MetadataRefreshedAtUtc = det is null ? null : DateTimeOffset.UtcNow,
+                        // Due immediately: the reconciliation pass below decides
+                        // download eligibility (never the discovery loop).
+                        NextMetadataRefreshAtUtc = DateTimeOffset.UtcNow.AddSeconds(-1),
                     };
                     _db.Videos.Add(video);
                     await _db.SaveChangesAsync(ct);
@@ -129,13 +143,10 @@ public sealed class ChannelScanner
                     bool shouldDownload;
                     if (isFirstScanEver && backfill == 0)
                     {
-                        // Only download the single latest video discovered? Spec says baseline, no auto-download.
-                        // We download nothing on first zero-backfill scan; UI offers "Download latest now".
                         shouldDownload = false;
                     }
                     else if (isFirstScanEver && backfill > 0)
                     {
-                        // Download the latest N.
                         var rankFromLatest = ordered.Count - 1 - i;
                         shouldDownload = rankFromLatest < backfill;
                     }
@@ -143,30 +154,25 @@ public sealed class ChannelScanner
                     {
                         shouldDownload = true;
                     }
-                    // Minimum-duration policy: never auto-enqueue a known-short
-                    // video (unknown duration is resolved by the worker before
-                    // any media is fetched; live videos are exempt).
-                    if (shouldDownload && video.DurationSeconds.HasValue
-                        && !DurationPolicy.IsDownloadEligible(video.DurationSeconds, minDuration, Helpers.IsLikelyLive(video)))
+                    if (!shouldDownload)
                     {
-                        _logger.LogInformation("Scan skipping short video {Video} ({Duration}s < {Min}s)",
-                            video.YouTubeVideoId, video.DurationSeconds, minDuration);
-                        shouldDownload = false;
-                    }
-                    if (shouldDownload)
-                    {
-                        video.ProcessingState = "QueuedForDownload";
+                        video.ProcessingState = VideoLifecycleReconciler.BaselineProcessingState;
                         await _db.SaveChangesAsync(ct);
-                        await _jobs.EnqueueAsync(JobType.DownloadVideo, 10, JobDedupeKeys.DownloadVideo(video.Id), channelId, video.Id, null, 5, ct);
                     }
                 }
             }
+
+            // Lifecycle reconciliation: existing unresolved videos (scheduled
+            // broadcasts, zero/unknown duration, processing replays) are
+            // refreshed and re-evaluated on every scan — including manual ones —
+            // so discovery dedupe never strands them.
+            var reconcile = await _lifecycle.ReconcileChannelAsync(channel, minDuration, ct);
             channel.LastSuccessfulScanAtUtc = DateTimeOffset.UtcNow;
             channel.LastError = null;
             if (plan.LatestPublished is not null && (channel.LastKnownVideoPublishedAtUtc is null || plan.LatestPublished > channel.LastKnownVideoPublishedAtUtc))
                 channel.LastKnownVideoPublishedAtUtc = plan.LatestPublished;
             await _db.SaveChangesAsync(ct);
-            _logger.LogInformation("Scanned channel {Channel} ({Name}): {Inserted} new of {Fetched}", channelId, channel.Name, inserted, fetched.Count);
+            LogScanCompleted(channel, fetched.Count, inserted, reconcile);
             return inserted;
         }
         catch (Exception ex)
@@ -177,6 +183,14 @@ public sealed class ChannelScanner
             throw;
         }
     }
+
+    private void LogScanCompleted(Channel channel, int fetched, int discovered, LifecycleReconcileReport r)
+        => _logger.LogInformation(
+            "CHANNEL_SCAN_COMPLETED channel={Channel} name={Name} fetched={Fetched} discovered={Discovered} reconciled={Reconciled} metadata_refreshed={Refreshed} lifecycle_transitions={Transitions} downloads_queued={Queued} duplicate_jobs_suppressed={Suppressed} confirmed_short={Short} deferred_upcoming={Upcoming} deferred_replay={Replay} deferred_unavailable={Unavailable} refresh_failures={Failures}",
+            channel.Id, channel.Name, fetched, discovered, r.Examined, r.MetadataRefreshed,
+            r.LifecycleTransitions, r.DownloadsQueued, r.DuplicatesSuppressed,
+            r.ConfirmedShort, r.DeferredUpcoming, r.DeferredReplay,
+            r.DeferredUnavailable, r.RefreshFailures);
 
     internal static VideoType ClassifyType(string? liveStatus)
     {
@@ -320,6 +334,13 @@ public sealed class JobDispatcher
             _logger.LogWarning("Job {Job} paused for storage: {Reason}", job.JobId, ex.Message);
             await queue.DeferAsync(job.JobId, ex.Message, TimeSpan.FromSeconds(30), CancellationToken.None);
         }
+        catch (DownloadDeferredException ex)
+        {
+            // Not a failure: retry later without consuming an attempt and without
+            // marking the job Succeeded (the video must stay re-evaluable).
+            _logger.LogInformation("Job {Job} deferred: {Reason} (retry in {Delay})", job.JobId, ex.Message, ex.RetryAfter);
+            await queue.DeferAsync(job.JobId, ex.Message, ex.RetryAfter, CancellationToken.None);
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Job {Job} type {Type} failed", job.JobId, job.Type);
@@ -402,6 +423,23 @@ public sealed class JobDispatcher
             await DownloadCoreAsync(scope, db, queue, yt, ff, storage, logger, job, video, ct);
         }
         catch (OperationCanceledException) { throw; }
+        catch (DownloadDeferredException ex)
+        {
+            // Not a failure: the media/replay is not available yet. Defer the
+            // job without consuming an attempt and leave the video re-evaluable.
+            try
+            {
+                video.ProcessingState = "Discovered";
+                video.DownloadState = "Pending";
+                video.NextMetadataRefreshAtUtc = DateTimeOffset.UtcNow + ex.RetryAfter;
+                video.UpdatedAtUtc = DateTimeOffset.UtcNow;
+                await db.SaveChangesAsync(CancellationToken.None);
+                await queue.DeferAsync(job.JobId, ex.Message, ex.RetryAfter, CancellationToken.None);
+            }
+            catch { }
+            logger.LogInformation("Download deferred for video {Video}: {Reason}", video.YouTubeVideoId, ex.Message);
+            throw;
+        }
         catch (StorageUnavailableException)
         {
             try
@@ -445,8 +483,30 @@ public sealed class JobDispatcher
             db,
             scope.ServiceProvider.GetRequiredService<ISettingsService>(),
             scope.ServiceProvider.GetRequiredService<IYouTubeApiClient>(),
+            yt,
             video, logger, ct);
-        if (!durationGate.Allowed) throw new InvalidOperationException(durationGate.SkipMessage);
+        if (durationGate.Outcome == DownloadGateOutcome.ConfirmedShort)
+            throw new InvalidOperationException("Skipped: " + durationGate.Message);
+        if (durationGate.Outcome == DownloadGateOutcome.Deferred)
+            throw new DownloadDeferredException(durationGate.Message ?? "download deferred",
+                durationGate.RetryAfter ?? TimeSpan.FromMinutes(10));
+
+        // A finished broadcast may still be processing its replay. Do not spend
+        // a download (or an attempt) on media that does not exist yet.
+        var gateLifecycle = VideoLifecyclePolicy.Classify(new VideoLifecycleInputs(
+            video.LiveStatus, video.ScheduledStartAtUtc, video.ActualLiveStartAtUtc,
+            video.ActualLiveEndAtUtc, video.DurationSeconds, video.Availability, video.IsDownloaded),
+            DateTimeOffset.UtcNow);
+        if (gateLifecycle is VideoLifecycle.CompletedReplay or VideoLifecycle.ReplayPending)
+        {
+            var (available, availabilityError) = await yt.CheckVodAvailableAsync(video.YouTubeVideoId, ct);
+            if (!available && !Helpers.LooksPermanentlyUnavailable(availabilityError))
+                throw new DownloadDeferredException(
+                    "replay not ready: " + (availabilityError ?? "no playable formats"),
+                    TimeSpan.FromMinutes(10));
+            if (!available)
+                throw new InvalidOperationException("Skipped: unavailable (" + availabilityError + ")");
+        }
         var videoUrl = $"https://www.youtube.com/watch?v={video.YouTubeVideoId}";
         var tempPath = Path.Combine(storage.TempRoot, $"{video.YouTubeVideoId}_{Guid.NewGuid():N}.mp4");
         var progress = new Progress<DownloadProgress>(p =>
@@ -1907,48 +1967,165 @@ internal static class Helpers
             (v.LiveStatus.Equals("live", StringComparison.OrdinalIgnoreCase) ||
              v.LiveStatus.Equals("is_live", StringComparison.OrdinalIgnoreCase)))
            || (v.ActualLiveStartAtUtc is not null && v.ActualLiveEndAtUtc is null);
+
+    /// <summary>yt-dlp error text that means "this will never download", as
+    /// opposed to "not ready yet". Used to stop retry loops on dead videos.</summary>
+    public static bool LooksPermanentlyUnavailable(string? error)
+    {
+        if (string.IsNullOrWhiteSpace(error)) return false;
+        var e = error.ToLowerInvariant();
+        return e.Contains("private video") || e.Contains("members-only") || e.Contains("members only")
+            || e.Contains("has been removed") || e.Contains("no longer available")
+            || e.Contains("does not exist") || e.Contains("not available in your country")
+            || e.Contains("copyright") || e.Contains("blocked it");
+    }
+}
+
+public enum DownloadGateOutcome
+{
+    Allowed,
+    /// <summary>Duration is known and below the minimum: never download.</summary>
+    ConfirmedShort,
+    /// <summary>Cannot download yet (not aired, replay processing, unavailable).</summary>
+    Deferred,
+}
+
+/// <summary>Thrown when a download must wait (broadcast not finished, replay
+/// not published yet). The job is deferred without consuming an attempt.</summary>
+public sealed class DownloadDeferredException : Exception
+{
+    public TimeSpan RetryAfter { get; }
+    public DownloadDeferredException(string message, TimeSpan retryAfter) : base(message) => RetryAfter = retryAfter;
 }
 
 /// <summary>
-/// Server-side minimum-duration gate for downloads. Unknown VOD duration is
-/// resolved via cheap API metadata first (never assumed short); currently-live
-/// videos are exempt. A skip restores Discovered/Pending so lowering the
-/// setting later re-admits the video.
+/// Server-side minimum-duration gate for downloads. Zero or unknown duration is
+/// resolved through the provider (and yt-dlp for finished broadcasts) before any
+/// decision: it is never proof of a short video. Currently scheduled/live
+/// broadcasts are deferred, not skipped; only a resolved duration below the
+/// minimum is a confirmed skip.
 /// </summary>
 public static class DownloadDurationGate
 {
-    public static async Task<(bool Allowed, string? SkipMessage)> CheckAsync(
-        UWatchTubeDbContext db, ISettingsService settings, IYouTubeApiClient api,
+    public static async Task<(DownloadGateOutcome Outcome, string? Message, TimeSpan? RetryAfter)> CheckAsync(
+        UWatchTubeDbContext db, ISettingsService settings, IYouTubeApiClient api, IYtDlpService ytdlp,
         Domain.Video video, ILogger logger, CancellationToken ct)
     {
         var min = (await settings.GetAsync(ct)).MinimumVideoDurationSeconds;
-        bool live = Helpers.IsLikelyLive(video);
-        if (min > 0 && !live && video.DurationSeconds is null)
+        var now = DateTimeOffset.UtcNow;
+
+        var lifecycle = VideoLifecyclePolicy.Classify(new VideoLifecycleInputs(
+            video.LiveStatus, video.ScheduledStartAtUtc, video.ActualLiveStartAtUtc,
+            video.ActualLiveEndAtUtc, video.DurationSeconds, video.Availability, video.IsDownloaded), now);
+
+        // Preserve the active-live exemption: the minimum duration never blocks
+        // a currently-airing stream (recording/manual download decide separately).
+        if (lifecycle == VideoLifecycle.Live)
+            return (DownloadGateOutcome.Allowed, null, null);
+        // An announced-but-unstarted broadcast has no media to fetch yet.
+        if (lifecycle == VideoLifecycle.Scheduled)
+        {
+            var pendingDelay = VideoLifecyclePolicy.RefreshBackoff(DownloadEligibility.DeferredScheduled, 1);
+            return (DownloadGateOutcome.Deferred,
+                VideoLifecyclePolicy.Describe(DownloadEligibility.DeferredScheduled, lifecycle, video.DurationSeconds, min),
+                pendingDelay);
+        }
+
+        // Unresolved duration: ask the provider first.
+        if (video.DurationSeconds is null or <= 0)
         {
             try
             {
                 var det = (await api.GetVideoDetailsAsync(new[] { video.YouTubeVideoId }, ct)).FirstOrDefault();
-                if (det?.DurationSeconds is not null)
+                if (det is not null)
                 {
-                    video.DurationSeconds = det.DurationSeconds;
+                    if (det.DurationSeconds is > 0) video.DurationSeconds = det.DurationSeconds;
+                    if (!string.IsNullOrWhiteSpace(det.LiveStatus)) video.LiveStatus = det.LiveStatus;
+                    if (det.ScheduledStartAtUtc is not null) video.ScheduledStartAtUtc = det.ScheduledStartAtUtc;
+                    if (det.ActualStartAtUtc is not null) video.ActualLiveStartAtUtc = det.ActualStartAtUtc;
+                    if (det.ActualEndAtUtc is not null) video.ActualLiveEndAtUtc = det.ActualEndAtUtc;
+                    if (!string.IsNullOrWhiteSpace(det.Availability)) video.Availability = det.Availability;
+                    video.MetadataRefreshedAtUtc = now;
+                    video.UpdatedAtUtc = now;
                     await db.SaveChangesAsync(ct);
                 }
             }
+            catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
-                logger.LogWarning(ex, "Duration lookup failed for video {Video}; proceeding without duration gate", video.YouTubeVideoId);
+                logger.LogWarning(ex, "Duration lookup failed for video {Video}", video.YouTubeVideoId);
+            }
+
+            lifecycle = VideoLifecyclePolicy.Classify(new VideoLifecycleInputs(
+                video.LiveStatus, video.ScheduledStartAtUtc, video.ActualLiveStartAtUtc,
+                video.ActualLiveEndAtUtc, video.DurationSeconds, video.Availability, video.IsDownloaded), now);
+        }
+
+        // Finished broadcast with no duration: yt-dlp knows the replay length.
+        if (lifecycle == VideoLifecycle.ReplayPending && video.DurationSeconds is null or <= 0)
+        {
+            try
+            {
+                var probe = await ytdlp.ProbeAsync($"https://www.youtube.com/watch?v={video.YouTubeVideoId}", ct);
+                if (probe.DurationSeconds is > 0)
+                {
+                    video.DurationSeconds = probe.DurationSeconds;
+                    if (!string.IsNullOrWhiteSpace(probe.LiveStatus)) video.LiveStatus = probe.LiveStatus;
+                    if (!string.IsNullOrWhiteSpace(probe.Availability)) video.Availability = probe.Availability;
+                    video.MetadataRefreshedAtUtc = now;
+                    video.UpdatedAtUtc = now;
+                    await db.SaveChangesAsync(ct);
+                    lifecycle = VideoLifecyclePolicy.Classify(new VideoLifecycleInputs(
+                        video.LiveStatus, video.ScheduledStartAtUtc, video.ActualLiveStartAtUtc,
+                        video.ActualLiveEndAtUtc, video.DurationSeconds, video.Availability, video.IsDownloaded), now);
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                logger.LogDebug(ex, "yt-dlp duration fallback failed for {Video}", video.YouTubeVideoId);
             }
         }
-        if (video.DurationSeconds.HasValue && !DurationPolicy.IsDownloadEligible(video.DurationSeconds, min, live))
+
+        var outcome = VideoLifecyclePolicy.Evaluate(lifecycle, video.DurationSeconds, min, video.IsDownloaded);
+        var description = VideoLifecyclePolicy.Describe(outcome, lifecycle, video.DurationSeconds, min);
+
+        switch (outcome)
         {
-            var msg = DurationPolicy.SkipMessage(video.DurationSeconds.Value, min);
-            logger.LogInformation("Download skipped for video {Video}: {Message}", video.YouTubeVideoId, msg);
-            video.ProcessingState = "Discovered";
-            video.DownloadState = "Pending";
-            video.UpdatedAtUtc = DateTimeOffset.UtcNow;
-            await db.SaveChangesAsync(ct);
-            return (false, msg);
+            case DownloadEligibility.Eligible:
+            case DownloadEligibility.AlreadyDownloaded:
+                return (DownloadGateOutcome.Allowed, null, null);
+
+            case DownloadEligibility.ConfirmedShort:
+                logger.LogInformation("Download skipped for video {Video}: {Message}", video.YouTubeVideoId, description);
+                video.ProcessingState = "Discovered";
+                video.DownloadState = "Pending";
+                video.NextMetadataRefreshAtUtc = null;
+                video.UpdatedAtUtc = now;
+                await db.SaveChangesAsync(ct);
+                return (DownloadGateOutcome.ConfirmedShort, description, null);
+
+            default:
+            {
+                video.MetadataRefreshAttempts++;
+                var delay = VideoLifecyclePolicy.RefreshBackoff(outcome, video.MetadataRefreshAttempts);
+                if (delay <= TimeSpan.Zero) delay = TimeSpan.FromMinutes(10);
+                if (video.MetadataRefreshAttempts > VideoLifecyclePolicy.MaxRefreshAttempts)
+                {
+                    video.NextMetadataRefreshAtUtc = null;
+                    logger.LogInformation("Download giving up on {Video} after {Attempts} attempts: {Message}",
+                        video.YouTubeVideoId, video.MetadataRefreshAttempts, description);
+                    return (DownloadGateOutcome.ConfirmedShort, description, null);
+                }
+                video.ProcessingState = "Discovered";
+                video.DownloadState = "Pending";
+                video.NextMetadataRefreshAtUtc = now + delay;
+                video.UpdatedAtUtc = now;
+                await db.SaveChangesAsync(ct);
+                logger.LogInformation("Download deferred for video {Video}: {Message} (retry in {Delay})",
+                    video.YouTubeVideoId, description, delay);
+                return (DownloadGateOutcome.Deferred, description, delay);
+            }
         }
-        return (true, null);
     }
 }

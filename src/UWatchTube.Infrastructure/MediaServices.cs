@@ -13,10 +13,18 @@ public sealed class YtDlpService : IYtDlpService
     private readonly UWatchTubeOptions _opts;
     private readonly ILogger<YtDlpService> _logger;
     private static readonly Regex ProgressRegex = new(@"(?<pct>\d{1,3}(?:\.\d+)?)%.*?of\s+(?<total>[0-9.]+\s*[KMGT]?i?B).*?at\s+(?<speed>[0-9.]+\s*[KMGT]?i?B/s).*?ETA\s+(?<eta>[0-9:]+)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
-    // Prefer web/mweb: YouTube's Android client now commonly requires a GVS PO token
-    // and can return no playable formats. Keep Android as a last fallback.
-    private static readonly string[] DownloadPlayerClients = ["web", "mweb", "android"];
-    private const string ProbePlayerClients = "web,mweb,android";
+    // yt-dlp's own client selection first: it resolves formats for videos whose
+    // forced clients hit the SABR-only wall (yt-dlp issue 12482, which mweb/
+    // android report as "Some … formats have been skipped as they are missing a
+    // URL"). Forcing "web" aborts this build with "cannot access local variable
+    // 'new_player_ytcfg'", so the explicit ladder is mweb then android.
+    // YouTube's JS "n" challenge must be solvable or most https formats are
+    // SABR-only. yt-dlp's supported mechanism is to fetch the EJS solver bundle
+    // (deno is installed as the JS runtime). Without it the availability probe
+    // fails with "n challenge solving failed".
+    private static readonly string[] RemoteComponents = ["--remote-components", "ejs:github"];
+    private static readonly string?[] DownloadPlayerClients = [null, "mweb", "android"];
+    private static readonly string?[] ProbeClientLadder = [null, "mweb,android"];
     // Subtitles are the opposite story: web/mweb now demand PO tokens for sub
     // formats (403s), while android/ios clients stay exempt. Ladder PO-exempt
     // first so caption fetches survive without any user-supplied token.
@@ -38,7 +46,7 @@ public sealed class YtDlpService : IYtDlpService
         ArgumentException.ThrowIfNullOrWhiteSpace(videoUrl);
         try
         {
-            var (exit, stdout, stderr) = await RunAsync(["-J", "--no-playlist", "--extractor-args", $"youtube:player_client={ProbePlayerClients}", videoUrl], ct);
+            var (exit, stdout, stderr) = await RunWithClientFallbackAsync(["-J", "--no-playlist", .. RemoteComponents, videoUrl], ct);
             if (exit != 0)
             {
                 _logger.LogWarning("yt-dlp probe failed for {Url} exit {Exit}: {Err}", videoUrl, exit, Truncate(stderr, 2000));
@@ -53,7 +61,13 @@ public sealed class YtDlpService : IYtDlpService
             bool isLive = root.TryGetProperty("is_live", out var lv) && lv.ValueKind == JsonValueKind.True;
             var channelId = Get("channel_id");
             var channel = Get("channel") ?? Get("uploader");
-            return new VideoProbeResult(true, id, title, liveStatus, isLive, null, channelId, channel);
+            long? durationSeconds = null;
+            if (root.TryGetProperty("duration", out var dv) && dv.ValueKind == JsonValueKind.Number
+                && dv.TryGetDouble(out var dur) && dur > 0)
+                durationSeconds = (long)Math.Round(dur);
+            var availability = Get("availability");
+            return new VideoProbeResult(true, id, title, liveStatus, isLive, null, channelId, channel,
+                durationSeconds, availability);
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)
@@ -77,27 +91,32 @@ public sealed class YtDlpService : IYtDlpService
                 try
                 {
                     using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    var args = new List<string>
+                    var args = new List<string> { "--newline", "--no-playlist" };
+                    args.AddRange(RemoteComponents);
+                    if (playerClient is not null)
                     {
-                        "--newline", "--no-playlist",
-                        "--extractor-args", $"youtube:player_client={playerClient}",
+                        args.Add("--extractor-args");
+                        args.Add($"youtube:player_client={playerClient}");
+                    }
+                    args.AddRange(new[]
+                    {
                         "--retries", "3", "--fragment-retries", "3", "--retry-sleep", "2",
                         "--progress-template", "%(progress._percent_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.speed_str)s|%(progress.eta_str)s|%(info.id)s",
                         "-f", format ?? "bv*[ext=mp4][vcodec^=avc1]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
                         "--merge-output-format", "mp4",
                         "-o", tempFilePath, videoUrl
-                    };
-                    _logger.LogInformation("Download attempt {Url} with player client {Client} (try {Attempt})", videoUrl, playerClient, attempt);
+                    });
+                    _logger.LogInformation("Download attempt {Url} with player client {Client} (try {Attempt})", videoUrl, playerClient ?? "default", attempt);
                     var result = await RunWithProgressAsync(args, progress, linked.Token);
                     if (result.exit == 0 && File.Exists(tempFilePath) && new FileInfo(tempFilePath).Length > 0)
                     {
-                        _logger.LogInformation("Download succeeded {Url} -> {Path} ({Bytes} bytes) via {Client}", videoUrl, tempFilePath, new FileInfo(tempFilePath).Length, playerClient);
+                        _logger.LogInformation("Download succeeded {Url} -> {Path} ({Bytes} bytes) via {Client}", videoUrl, tempFilePath, new FileInfo(tempFilePath).Length, playerClient ?? "default");
                         return new DownloadResult(true, tempFilePath, new FileInfo(tempFilePath).Length, null, 0, null, false);
                     }
                     if (linked.Token.IsCancellationRequested || ct.IsCancellationRequested)
                         return new DownloadResult(false, null, null, null, result.exit, "Canceled", true);
                     var err = Truncate(result.stderr, 4000);
-                    _logger.LogWarning("Download attempt {Url} client {Client} try {Attempt} failed exit {Exit}: {Err}", videoUrl, playerClient, attempt, result.exit, err);
+                    _logger.LogWarning("Download attempt {Url} client {Client} try {Attempt} failed exit {Exit}: {Err}", videoUrl, playerClient ?? "default", attempt, result.exit, err);
                     if (IsPermanent(err))
                         return new DownloadResult(false, null, null, null, result.exit, err, false);
                     last = new InvalidOperationException(err);
@@ -128,9 +147,8 @@ public sealed class YtDlpService : IYtDlpService
         var url = $"https://www.youtube.com/watch?v={youtubeVideoId}";
         try
         {
-            var (exit, stdout, stderr) = await RunAsync(["--skip-download", "--no-playlist",
-                "--extractor-args", $"youtube:player_client={ProbePlayerClients}",
-                "--print", "%(id)s", url], ct);
+            var (exit, stdout, stderr) = await RunWithClientFallbackAsync(["--skip-download", "--no-playlist",
+                .. RemoteComponents, "--print", "%(id)s", url], ct);
             if (exit == 0 && !string.IsNullOrWhiteSpace(stdout))
                 return (true, null);
             var err = Truncate(stderr, 1000);
@@ -149,7 +167,7 @@ public sealed class YtDlpService : IYtDlpService
         ArgumentException.ThrowIfNullOrWhiteSpace(channelLiveUrl);
         try
         {
-            var (exit, stdout, stderr) = await RunAsync(["-J", "--no-playlist", "--extractor-args", $"youtube:player_client={ProbePlayerClients}", channelLiveUrl], ct);
+            var (exit, stdout, stderr) = await RunWithClientFallbackAsync(["-J", "--no-playlist", .. RemoteComponents, channelLiveUrl], ct);
             if (exit != 0)
             {
                 _logger.LogDebug("Live probe: not live or failed for {Url}: {Err}", channelLiveUrl, Truncate(stderr, 1000));
@@ -394,6 +412,25 @@ public sealed class YtDlpService : IYtDlpService
         if (dot < 0) return "en";
         var lang = name[(dot + 1)..];
         return string.IsNullOrWhiteSpace(lang) ? "en" : lang;
+    }
+
+    /// <summary>Runs yt-dlp with its default client selection, retrying with an
+    /// explicit mweb/android ladder if the defaults fail (upstream client drift).</summary>
+    private async Task<(int exit, string stdout, string stderr)> RunWithClientFallbackAsync(string[] baseArgs, CancellationToken ct)
+    {
+        (int exit, string stdout, string stderr) last = (1, string.Empty, "no attempt");
+        foreach (var client in ProbeClientLadder)
+        {
+            var args = new List<string>(baseArgs);
+            if (client is not null)
+            {
+                args.Add("--extractor-args");
+                args.Add($"youtube:player_client={client}");
+            }
+            last = await RunAsync(args.ToArray(), ct);
+            if (last.exit == 0) return last;
+        }
+        return last;
     }
 
     private async Task<(int exit, string stdout, string stderr)> RunAsync(string[] args, CancellationToken ct)

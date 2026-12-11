@@ -657,16 +657,25 @@ public sealed class VideosController : ControllerBase
                 _logger.LogInformation("Download already queued/running for video {Video}", id);
                 return Ok(new { queued = false, message = "Download already queued or running." });
             }
-            // Minimum-duration policy: refuse known-short videos with a clear
-            // message (not a failure). Unknown duration is resolved by the
-            // worker before any media is fetched; live videos are exempt.
+            // Lifecycle-aware manual download: refresh stale metadata first, then
+            // apply the same policy the scanner/worker use. A scheduled broadcast
+            // is refused with a clear reason; a finished replay is queued; only a
+            // resolved duration below the minimum is a "too short" refusal.
             var minDuration = (await _settings.GetAsync(ct)).MinimumVideoDurationSeconds;
-            if (video.DurationSeconds.HasValue
-                && !DurationPolicy.IsDownloadEligible(video.DurationSeconds, minDuration, LiveCaptureProjector.IsLive(video)))
+            await RefreshLifecycleMetadataAsync(video, ct);
+            var lifecycle = VideoLifecyclePolicy.Classify(new VideoLifecycleInputs(
+                video.LiveStatus, video.ScheduledStartAtUtc, video.ActualLiveStartAtUtc,
+                video.ActualLiveEndAtUtc, video.DurationSeconds, video.Availability, video.IsDownloaded),
+                DateTimeOffset.UtcNow);
+            var eligibility = VideoLifecyclePolicy.Evaluate(lifecycle, video.DurationSeconds, minDuration, downloaded: false);
+            var decision = VideoLifecyclePolicy.Describe(eligibility, lifecycle, video.DurationSeconds, minDuration);
+            if (eligibility is DownloadEligibility.ConfirmedShort or DownloadEligibility.DeferredScheduled)
             {
-                var msg = DurationPolicy.SkipMessage(video.DurationSeconds.Value, minDuration);
-                _logger.LogInformation("Manual download skipped for video {Video}: {Message}", id, msg);
-                return Ok(new { queued = false, message = msg });
+                var message = eligibility == DownloadEligibility.ConfirmedShort
+                    ? "Skipped: " + decision
+                    : decision;
+                _logger.LogInformation("Manual download refused for video {Video}: {Decision}", id, decision);
+                return Ok(new { queued = false, message });
             }
             var jobId = await _jobs.EnqueueAsync(JobType.DownloadVideo, 10, dedupe, video.ChannelId, video.Id, null, 5, ct);
             _logger.LogInformation("Manual download queued for video {Video} job {Job}", id, jobId);
@@ -676,6 +685,32 @@ public sealed class VideosController : ControllerBase
         {
             _logger.LogError(ex, "Manual download failed for video {Id}", id);
             throw;
+        }
+    }
+
+    /// <summary>Refresh provider metadata for a video whose duration/lifecycle is
+    /// unresolved, so manual actions never act on stale "upcoming/0s" state.</summary>
+    private async Task RefreshLifecycleMetadataAsync(Domain.Video video, CancellationToken ct)
+    {
+        if (video.DurationSeconds is not (null or <= 0)) return;
+        try
+        {
+            var det = (await _yt.GetVideoDetailsAsync(new[] { video.YouTubeVideoId }, ct)).FirstOrDefault();
+            if (det is null) return;
+            if (det.DurationSeconds is > 0) video.DurationSeconds = det.DurationSeconds;
+            if (!string.IsNullOrWhiteSpace(det.LiveStatus)) video.LiveStatus = det.LiveStatus;
+            if (det.ScheduledStartAtUtc is not null) video.ScheduledStartAtUtc = det.ScheduledStartAtUtc;
+            if (det.ActualStartAtUtc is not null) video.ActualLiveStartAtUtc = det.ActualStartAtUtc;
+            if (det.ActualEndAtUtc is not null) video.ActualLiveEndAtUtc = det.ActualEndAtUtc;
+            if (!string.IsNullOrWhiteSpace(det.Availability)) video.Availability = det.Availability;
+            video.MetadataRefreshedAtUtc = DateTimeOffset.UtcNow;
+            video.UpdatedAtUtc = DateTimeOffset.UtcNow;
+            await _db.SaveChangesAsync(ct);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Metadata refresh before manual download failed for {Video}", video.YouTubeVideoId);
         }
     }
 

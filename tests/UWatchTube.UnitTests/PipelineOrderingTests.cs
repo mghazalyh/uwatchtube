@@ -144,7 +144,7 @@ public sealed class PipelineOrderingTests
     {
         var ch = new Channel { YouTubeChannelId = "UC" + Guid.NewGuid().ToString("N")[..22], Name = "C", StorageKey = "UC" + Guid.NewGuid().ToString("N")[..22] };
         rig.Db.Channels.Add(ch);
-        var video = new Video { YouTubeVideoId = "ord" + Guid.NewGuid().ToString("N")[..8], ChannelId = ch.Id, Title = "V", ProcessingState = "Discovered" };
+        var video = new Video { YouTubeVideoId = "ord" + Guid.NewGuid().ToString("N")[..8], ChannelId = ch.Id, Title = "V", ProcessingState = "Discovered", DurationSeconds = 3600, LiveStatus = "none" };
         rig.Db.Videos.Add(video);
         await rig.Db.SaveChangesAsync();
         return video.Id;

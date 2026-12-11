@@ -215,7 +215,35 @@ public sealed class YouTubeApiClient : IYouTubeApiClient
                     string? thumb = null;
                     if (sn.TryGetProperty("thumbnails", out var th) && th.TryGetProperty("medium", out var m) && m.TryGetProperty("url", out var u))
                         thumb = u.GetString();
-                    result.Add(new YouTubeVideoDetails(id, S("title") ?? id, S("description"), pub, duration, views, likes, comments, liveStatus, thumb));
+
+                    // Broadcast lifecycle: scheduled/actual times decide whether a
+                    // zero duration means "not aired yet" instead of "short".
+                    DateTimeOffset? scheduledStart = null, actualStart = null, actualEnd = null;
+                    if (it.TryGetProperty("liveStreamingDetails", out var lsd))
+                    {
+                        DateTimeOffset? T(string k) => lsd.TryGetProperty(k, out var v)
+                            && v.ValueKind == JsonValueKind.String
+                            && DateTimeOffset.TryParse(v.GetString(), out var dto)
+                                ? dto.ToUniversalTime() : null;
+                        scheduledStart = T("scheduledStartTime");
+                        actualStart = T("actualStartTime");
+                        actualEnd = T("actualEndTime");
+                    }
+                    // availability ("public"/"unlisted") lives under status; privacy
+                    // carries private/unlisted states that must not be retried forever.
+                    string? availability = null;
+                    if (it.TryGetProperty("status", out var stat))
+                    {
+                        if (stat.TryGetProperty("privacyStatus", out var pv) && pv.ValueKind == JsonValueKind.String)
+                            availability = pv.GetString();
+                        if (stat.TryGetProperty("uploadStatus", out var uv) && uv.ValueKind == JsonValueKind.String
+                            && uv.GetString() is "rejected" or "deleted" or "failed")
+                            availability = "deleted";
+                    }
+
+                    result.Add(new YouTubeVideoDetails(id, S("title") ?? id, S("description"), pub, duration,
+                        views, likes, comments, liveStatus, thumb,
+                        scheduledStart, actualStart, actualEnd, availability));
                 }
             }
             return result;
